@@ -2,7 +2,7 @@
 
 面向长信科技模组三车间的共享 Agent Skill。把现场照片和工序信息发给 AI，AI 按模组三“新版SOP模版”自动生成可直接打印的作业指导书（Excel）。
 
-**技能标识：`sop-generator` · 版本：1.0.1**
+**技能标识：`sop-generator` · 版本：1.1.0**
 
 本项目由个人整理分享，不是长信科技正式发布的制度。名称用于说明适用场景，不表示公司授权、认证或背书。
 
@@ -11,6 +11,7 @@
 - 沿用“新版SOP模版”的版式：行高、列宽、合并格、Logo、防护用品图原样保留。
 - 每页 3 个步骤，步骤多了自动分页，页码自动编。
 - 照片自动排版、裁边，按要点加红框、红字、红叉和箭头标注。
+- 生成前先出一张预览图，核对红框、红字、裁边准不准，再生成 Excel。
 - 正确动作、错误示范（问题/影响）、作业者确认事项、注意事项、不良品处理方式按统一写法填写。
 - 数值不编造：照片里看不出、你也没提供的数值会写成【待确认】，交付时逐条列给你。
 
@@ -25,7 +26,8 @@ AI 不会直接生成：它先把所有照片读一遍并编号，列一张“�
 ## 运行环境
 
 - 需要能运行 Python 3 的 AI 客户端（如 WorkBuddy / CodeBuddy、Claude Code、Codex 等支持 Agent Skills 的客户端）。
-- 只用 Python 自带库就能运行；建议再装 Pillow（`pip install pillow`），会自动摆正手机照片方向并压缩体积。
+- 生成 Excel 只用 Python 自带库；预览图、摆正手机照片方向、压缩体积需要 Pillow（`pip install pillow`），建议先装好。
+- 苹果手机的 HEIC 照片还要装 `pillow-heif`，或先转成 jpg。
 
 ## 手动安装
 
@@ -50,6 +52,7 @@ SOP 名称：XXX上料作业指导书；适用产品：通用。
 也可以不用 AI，直接运行脚本（先按 `SKILL.md` 第三节写好内容 JSON）：
 
 ```text
+python skills/sop-generator/make_sop.py --preview 内容.json 预览.png
 python skills/sop-generator/make_sop.py 内容.json 输出.xlsx
 ```
 
@@ -64,7 +67,7 @@ skills/sop-generator/
 └── template/新版SOP模版.xlsx ← 空白模版
 ```
 
-更新使用语义化版本号，例如 `1.0.1`。
+更新使用语义化版本号，例如 `1.1.0`。
 
 ## 分享范围
 

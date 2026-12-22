@@ -2,11 +2,12 @@
 """按“新版SOP模版”生成作业指导书（xlsx）。
 
 用法：  python make_sop.py 内容.json 输出.xlsx [模板.xlsx]
-只用 Python 自带库；装了 Pillow 会自动摆正手机照片方向并压缩。
+        python make_sop.py --preview 内容.json 预览.png      只画步骤区照片和标注，用来检查框得准不准
+生成 Excel 只用 Python 自带库；装了 Pillow 会自动摆正手机照片方向并压缩，预览必须有 Pillow。
 做法：复制模板里那一页（行高、列宽、合并格、logo、防护用品图都原样保留），
 每 3 个步骤一页，往格子里填字、往图区放照片和红框/红叉/红字标注。
 """
-import sys, os, json, re, zipfile, io, math, struct
+import sys, os, json, re, zipfile, io, math, struct, datetime
 from xml.sax.saxutils import escape
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -196,24 +197,32 @@ def image_size(data):
 
 
 def load_image(path):
-    """返回 (字节, 扩展名, 宽, 高)。有 Pillow 就摆正方向、缩到长边 1600 像素。"""
+    """返回 (字节, 扩展名, 宽, 高)。有 Pillow 就摆正方向、缩到长边 1600 像素。读不了的格式抛 ValueError。"""
     with open(path, 'rb') as f:
         data = f.read()
     try:
         from PIL import Image, ImageOps
-        im = Image.open(io.BytesIO(data))
-        im = ImageOps.exif_transpose(im).convert('RGB')
-        im.thumbnail((1600, 1600))
-        buf = io.BytesIO()
-        im.save(buf, 'JPEG', quality=85)
-        return buf.getvalue(), 'jpeg', im.size[0], im.size[1]
     except ImportError:
-        if not getattr(load_image, 'warned', False):
-            warn('电脑上没有 Pillow：照片没压缩，手机竖拍的照片可能是横着的，请打开检查')
-            load_image.warned = True
-    ext = 'png' if data[:4] == b'\x89PNG' else 'jpeg'
-    w, h = image_size(data)
-    return data, ext, w, h
+        warn('电脑上没有 Pillow：照片没压缩，手机竖拍的照片可能是横着的，请打开检查')
+        w, h = image_size(data)
+        return data, 'png' if data[:4] == b'\x89PNG' else 'jpeg', w, h
+    try:
+        from pillow_heif import register_heif_opener      # 苹果手机的 HEIC 照片，装了才支持
+        register_heif_opener()
+    except ImportError:
+        pass
+    try:
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+        if im.mode in ('RGBA', 'LA', 'P', 'PA'):          # 透明底垫白，不然会变黑
+            im = im.convert('RGBA')
+            im = Image.alpha_composite(Image.new('RGBA', im.size, 'white'), im)
+        im = im.convert('RGB')
+    except OSError:
+        raise ValueError('图片打不开')
+    im.thumbnail((1600, 1600))
+    buf = io.BytesIO()
+    im.save(buf, 'JPEG', quality=85)
+    return buf.getvalue(), 'jpeg', im.size[0], im.size[1]
 
 
 MAX_CROP = 0.22   # 自动裁剪时每个方向最多裁掉原图的 22%，避免裁掉要点
@@ -273,6 +282,40 @@ def layout(items, bx, by, bw, bh):
         x = x0 + c * (cw + gap) + (cw - w) / 2
         y = y0 + r * (ch + gap) + (ch - h) / 2
         out.append((rid, (x, y, w, h), crop, im))
+    return out
+
+
+def place_marks(img, crop, x, y, w, h):
+    """把一张照片的标注换算成实际位置（Excel 和预览共用，保证两边一致）。标注都收在图内。
+    返回 [('box', x, y, w, h) | ('arrow', x1, y1, x2, y2) | ('cross', x, y, 边长) | ('text', 字, 中心x, 中心y)]"""
+    cl, ct, cr, cb = crop
+    X = lambda f: x + (f - cl) / (1 - cl - cr) * w
+    Y = lambda f: y + (f - ct) / (1 - ct - cb) * h
+    clamp = lambda v, lo, hi: min(max(v, lo), hi)
+    out = []
+    for bx, by, bw, bh in img.get('boxes', []):
+        x1, y1 = clamp(X(bx), x, x + w), clamp(Y(by), y, y + h)
+        x2, y2 = clamp(X(bx + bw), x, x + w), clamp(Y(by + bh), y, y + h)
+        if x2 - x1 > w * 0.03 and y2 - y1 > h * 0.03:
+            out.append(('box', x1, y1, x2 - x1, y2 - y1))
+        else:
+            warn('%s 有个红框太小或被裁到图外，没画出来' % img.get('file', ''))
+    for x1, y1, x2, y2 in img.get('arrows', []):
+        out.append(('arrow', clamp(X(x1), x, x + w), clamp(Y(y1), y, y + h),
+                    clamp(X(x2), x, x + w), clamp(Y(y2), y, y + h)))
+    if img.get('mark') == 'ng':
+        s = min(w, h) * 0.32
+        cx, cy = img.get('cross', [0.82, 0.2])
+        out.append(('cross', clamp(X(cx), x + s / 2, x + w - s / 2) - s / 2,
+                    clamp(Y(cy), y + s / 2, y + h - s / 2) - s / 2, s))
+    for lb in img.get('labels', []):
+        if isinstance(lb, str):
+            lb = {'text': lb}
+        tw = text_units(lb['text']) * 12 * EMU_PER_PT * 1.05 + 4 * EMU_PER_PT
+        if tw > w:
+            warn('红字“%s”比照片还宽，请精简' % lb['text'])
+        lx = x + w / 2 if tw >= w else clamp(X(lb.get('x', 0.5)), x + tw / 2, x + w - tw / 2)
+        out.append(('text', lb['text'], lx, clamp(Y(lb.get('y', 0.88)), y + 0.08 * h, y + 0.92 * h)))
     return out
 
 
@@ -378,10 +421,6 @@ class Drawing:
     def add_picture(self, rid, x, y, w, h, img, crop=(0, 0, 0, 0)):
         """图片 + 红框/红叉/红字，组合在一起，拖动时一起走。
         crop=(左,上,右,下) 裁掉的比例，用 srcRect 实现，在 WPS 里还能再调；标注坐标按原图比例换算。"""
-        cl, ct, cr, cb = crop
-        kw, kh = 1 - cl - cr, 1 - ct - cb
-        X = lambda f: x + (f - cl) / kw * w
-        Y = lambda f: y + (f - ct) / kh * h
         src = ('<a:srcRect l="%d" t="%d" r="%d" b="%d"/>' % tuple(round(v * 100000) for v in crop)
                if any(crop) else '')
         kids = []
@@ -390,27 +429,15 @@ class Drawing:
                     '</xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="%s"/>%s<a:stretch><a:fillRect/></a:stretch>'
                     '</xdr:blipFill><xdr:spPr>%s<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>'
                     % (pid, pid, rid, src, self._xfrm(x, y, w, h)))
-        for b in img.get('boxes', []):
-            bx, by, bw, bh = b
-            x1, y1 = max(X(bx), x), max(Y(by), y)             # 红框裁到图片范围内
-            x2, y2 = min(X(bx + bw), x + w), min(Y(by + bh), y + h)
-            if x2 - x1 > w * 0.03 and y2 - y1 > h * 0.03:
-                kids.append(self._shape('rect', x1, y1, x2 - x1, y2 - y1, line=(28575, RED)))
-        for a in img.get('arrows', []):                   # [起点x, 起点y, 终点x, 终点y]，箭头指向终点
-            x1, y1, x2, y2 = X(a[0]), Y(a[1]), X(a[2]), Y(a[3])
-            kids.append(self._arrow(x1, y1, x2, y2))
-        if img.get('mark') == 'ng':
-            s = min(w, h) * 0.32
-            cx, cy = img.get('cross', [0.82, 0.2])
-            px = min(max(X(cx), x + s / 2), x + w - s / 2)     # 裁剪后也保证红叉在图内
-            py = min(max(Y(cy), y + s / 2), y + h - s / 2)
-            kids.append(self._shape('mathMultiply', px - s / 2, py - s / 2, s, s, fill=RED))
-        for lb in img.get('labels', []):
-            tw = text_units(lb['text']) * 12 * EMU_PER_PT * 1.05 + 4 * EMU_PER_PT
-            lx = X(lb.get('x', 0.5))
-            lx = x + w / 2 if tw >= w else min(max(lx, x + tw / 2), x + w - tw / 2)   # 整条字留在图内
-            ly = min(max(Y(lb.get('y', 0.88)), y + 0.08 * h), y + 0.92 * h)
-            kids.append(self._text(lb['text'], lx, ly))
+        for kind, *v in place_marks(img, crop, x, y, w, h):
+            if kind == 'box':
+                kids.append(self._shape('rect', *v, line=(28575, RED)))
+            elif kind == 'arrow':
+                kids.append(self._arrow(*v))
+            elif kind == 'cross':
+                kids.append(self._shape('mathMultiply', v[0], v[1], v[2], v[2], fill=RED))
+            else:
+                kids.append(self._text(*v))
         if len(kids) == 1:
             body = kids[0]
         else:
@@ -472,7 +499,8 @@ def build(spec, out_path, template):
             if header.get(k):
                 ncol ={'B8': 7, 'I8': 3, 'L8': 4, 'P8': 4, 'T8': 5, 'Y8': 4, 'AC8': 4, 'AG8': 6, 'AN8': 5}[ref]
                 sh.set_fit(ref, header[k], ncol * 3.78 / 2.2, 1.75, red=False)
-        ver = g('version', {})
+        ver = dict(g('version', {}))
+        ver.setdefault('date', datetime.date.today().strftime('%Y.%m.%d'))
         for k, ref in (('rev', 'AT8'), ('date', 'AW8'), ('content', 'AZ8'), ('checker', 'BC8'), ('author', 'BF8')):
             if ver.get(k):
                 sh.set(ref, ver[k])
@@ -554,7 +582,11 @@ def build(spec, out_path, template):
                     if not os.path.exists(path):
                         warn('找不到图片 %s（步骤%d）' % (im['file'], si + 1))
                         continue
-                    data, ext, pw, ph = load_image(path)
+                    try:
+                        data, ext, pw, ph = load_image(path)
+                    except ValueError as e:
+                        warn('%s 没放进去：%s，请转成 jpg 或 png（步骤%d）' % (im['file'], e, si + 1))
+                        continue
                     media_n += 1
                     mname = 'sop_img%d.%s' % (media_n, ext)
                     new_files['xl/media/' + mname] = data
@@ -572,10 +604,11 @@ def build(spec, out_path, template):
             if isinstance(confirms, str):
                 confirms = [confirms]
             ci = 0
+            starts = {pos: sp for pos, sp, _ in slots}      # 没写 span 的，跟上面那一格一样宽
             for cf in confirms:
                 if isinstance(cf, str):
                     cf = {'text': cf}
-                span = max(1, int(cf.get('span', 1)))
+                span = max(1, int(cf.get('span', starts.get(ci, 1))))
                 if ci + span > CELLS_PER_STEP:
                     warn('步骤%d 的确认事项超出 5 格，多的没放' % (si + 1))
                     break
@@ -642,17 +675,59 @@ def build(spec, out_path, template):
     return pages
 
 
+KNOWN = {
+    '最外层': 'title product header version note page_notes cautions ng_handling steps receivers signers',
+    'header': 'equipment control_value control_method process special special_mark startup_check instrument material',
+    '步骤': 'name label cells confirm',
+    '格子': 'images caption problem effect span',
+    '图片': 'file mark cross boxes labels arrows crop focus',
+}
+
+
 def check(spec):
-    """生成前自查：数值不要编、待确认项列出来、步骤名和格数合理。"""
+    """生成前自查：写错的键名、不在 0～1 的坐标、没有确认事项的错误示范、【待确认】项。"""
+    def keys(where, d, at):
+        for k in d:
+            if k not in KNOWN[where].split() and not k.startswith('_'):
+                warn('%s里的“%s”脚本不认识，没起作用，检查是不是写错了' % (at, k))
+
     todo = []
+    keys('最外层', spec, '最外层')
+    keys('header', spec.get('header') or {}, 'header ')
     for i, s in enumerate(spec.get('steps', []), 1):
+        at = '步骤%d ' % i
+        keys('步骤', s, at)
         blob = json.dumps(s, ensure_ascii=False)
         todo += ['步骤%d：%s' % (i, t) for t in re.findall(r'【待确认[^】]*】', blob)]
         if not s.get('cells'):
             warn('步骤%d 没有图片和说明' % i)
+        pos, starts, bad = 0, {}, []
         for c in s.get('cells', []):
+            keys('格子', c, at)
             if not c.get('images'):
                 warn('步骤%d 有一格没有图片' % i)
+            ims = [im for im in c.get('images', []) if isinstance(im, dict)]
+            for im in ims:
+                keys('图片', im, at)
+                nums = [v for b in im.get('boxes', []) + im.get('arrows', []) for v in b] + list(im.get('cross', []))
+                nums += [lb[k] for lb in im.get('labels', []) if isinstance(lb, dict) for k in ('x', 'y') if k in lb]
+                if any(v < 0 or v > 1 for v in nums):
+                    warn('步骤%d 的 %s 标注坐标不在 0～1 之间，要写成占照片宽高的比例' % (i, im.get('file', '')))
+            starts[pos] = max(1, int(c.get('span', 1)))
+            if c.get('problem') or any(im.get('mark') == 'ng' for im in ims):
+                bad.append(pos)
+            pos += starts[pos]
+        covered, ci = set(), 0
+        confirms = s.get('confirm', [])
+        for cf in [confirms] if isinstance(confirms, str) else confirms:
+            cf = {'text': cf} if isinstance(cf, str) else cf
+            span = max(1, int(cf.get('span', starts.get(ci, 1))))
+            if cf.get('text'):
+                covered.update(range(ci, ci + span))
+            ci += span
+        for b in bad:
+            if b not in covered:
+                warn('步骤%d 第 %d 格是错误示范，下面没有对应的确认事项' % (i, b + 1))
     blob = json.dumps({k: v for k, v in spec.items() if k != 'steps'}, ensure_ascii=False)
     todo += re.findall(r'【待确认[^】]*】', blob)
     if not spec.get('title', '').endswith('作业指导书'):
@@ -660,18 +735,99 @@ def check(spec):
     return todo
 
 
+def preview(spec, out, template):
+    """把每个步骤的照片和标注画成一张长图，位置和 Excel 里一样。"""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        sys.exit('预览需要 Pillow：先运行 pip install pillow')
+    with zipfile.ZipFile(template) as z:
+        geo = Geometry(z.read('xl/worksheets/sheet1.xml').decode('utf-8'))
+    k = 1 / 6000                                         # EMU → 像素
+    x0, y0 = geo.x(GRID_COL0), geo.y(BLOCK_ROWS[0])
+    cw, ch = geo.x(GRID_COL0 + 8) - x0, geo.y(BLOCK_ROWS[0] + 5) - y0
+    font = None
+    for fn in ('msyhbd.ttc', 'msyh.ttc', 'simsun.ttc', 'simhei.ttf', 'NotoSansCJK-Bold.ttc', 'PingFang.ttc'):
+        try:
+            font = ImageFont.truetype(fn, int(12 * EMU_PER_PT * k))
+            break
+        except OSError:
+            pass
+    font = font or ImageFont.load_default()
+    W, H, top = int(cw * k), int(ch * k), 32
+    steps = spec['steps']
+    im_all = Image.new('RGB', (W * CELLS_PER_STEP + 1, (H + top) * len(steps) + 1), 'white')
+    d = ImageDraw.Draw(im_all, 'RGBA')
+    for si, step in enumerate(steps):
+        oy = si * (H + top)
+        d.text((6, oy + 4), '步骤%d %s' % (si + 1, step.get('name', '')), fill='black', font=font)
+        pos = 0
+        for cell in step.get('cells', []):
+            sp = max(1, int(cell.get('span', 1)))
+            if pos + sp > CELLS_PER_STEP:
+                break
+            d.rectangle((pos * W, oy + top, (pos + sp) * W, oy + top + H), outline='black')
+            items = []
+            for im in cell.get('images', []):
+                im = {'file': im} if isinstance(im, str) else im
+                try:
+                    data, _, pw, ph = load_image(os.path.join(spec['_base'], im['file']))
+                    items.append((data, pw, ph, im))
+                except (OSError, ValueError) as e:
+                    warn('%s 读不了：%s' % (im['file'], e))
+            m = 0.035 * ch
+            for data, (x, y, w, h), crop, im in layout(items, m, m, cw * sp - 2 * m, ch - 2 * m) if items else []:
+                P = lambda vx, vy: (pos * W + vx * k, oy + top + vy * k)
+                pic = Image.open(io.BytesIO(data))
+                pw, ph = pic.size
+                pic = pic.crop((int(pw * crop[0]), int(ph * crop[1]), int(pw * (1 - crop[2])), int(ph * (1 - crop[3]))))
+                im_all.paste(pic.resize((max(1, int(w * k)), max(1, int(h * k)))), tuple(map(int, P(x, y))))
+                for kind, *v in place_marks(im, crop, x, y, w, h):
+                    if kind == 'box':
+                        d.rectangle(P(v[0], v[1]) + P(v[0] + v[2], v[1] + v[3]), outline='red', width=5)
+                    elif kind == 'arrow':
+                        (ax, ay), (bx, by) = P(v[0], v[1]), P(v[2], v[3])
+                        t = math.atan2(by - ay, bx - ax)
+                        d.line((ax, ay, bx, by), fill='red', width=5)
+                        d.polygon([(bx, by)] + [(bx - 20 * math.cos(t + s), by - 20 * math.sin(t + s)) for s in (0.45, -0.45)], fill='red')
+                    elif kind == 'cross':
+                        (ax, ay), (bx, by) = P(v[0] + v[2] * .2, v[1] + v[2] * .2), P(v[0] + v[2] * .8, v[1] + v[2] * .8)
+                        d.line((ax, ay, bx, by), fill='red', width=14)
+                        d.line((ax, by, bx, ay), fill='red', width=14)
+                    else:
+                        c = P(v[1], v[2])
+                        d.rectangle(d.textbbox(c, v[0], font=font, anchor='mm'), fill=(255, 255, 255, 178))
+                        d.text(c, v[0], fill='red', font=font, anchor='mm')
+            pos += sp
+    im_all.save(out)
+
+
 def main():
-    if len(sys.argv) < 3:
+    for f in (sys.stdout, sys.stderr):
+        if hasattr(f, 'reconfigure'):
+            f.reconfigure(errors='replace')              # 控制台显示不了的字用 ? 代替，不要因此中断
+    args = [a for a in sys.argv[1:] if a != '--preview']
+    if len(args) < 2:
         print(__doc__)
         sys.exit(1)
-    spec_path, out = sys.argv[1], sys.argv[2]
-    template = sys.argv[3] if len(sys.argv) > 3 else DEFAULT_TEMPLATE
-    with open(spec_path, encoding='utf-8') as f:
-        spec = json.load(f)
+    spec_path, out = args[:2]
+    template = args[2] if len(args) > 2 else DEFAULT_TEMPLATE
+    with open(spec_path, encoding='utf-8-sig') as f:
+        try:
+            spec = json.load(f)
+        except json.JSONDecodeError as e:
+            sys.exit('内容文件格式不对：第 %d 行第 %d 列附近（%s）' % (e.lineno, e.colno, e.msg))
     spec['_base'] = os.path.dirname(os.path.abspath(spec_path))
     todo = check(spec)
-    pages = build(spec, out, template)
-    print('已生成：%s（共 %d 页，%d 个步骤）' % (out, pages, len(spec['steps'])))
+    if '--preview' in sys.argv:
+        preview(spec, out, template)
+        print('预览图：%s' % out)
+    else:
+        try:
+            pages = build(spec, out, template)
+        except PermissionError:
+            sys.exit('写不进 %s：多半是正在 WPS 里打开着，关掉它或换个文件名再生成' % out)
+        print('已生成：%s（共 %d 页，%d 个步骤）' % (out, pages, len(spec['steps'])))
     for w in dict.fromkeys(WARN):
         print('提醒：' + w)
     for t in todo:
