@@ -1,0 +1,73 @@
+# 长信科技SOP生成
+
+面向长信科技模组三车间的共享 Agent Skill。把现场照片和工序信息发给 AI，AI 按模组三“新版SOP模版”自动生成可直接打印的作业指导书（Excel）。
+
+**技能标识：`sop-generator` · 版本：1.0.0**
+
+本项目由个人整理分享，不是长信科技正式发布的制度。名称用于说明适用场景，不表示公司授权、认证或背书。
+
+## 它会帮你做什么
+
+- 沿用“新版SOP模版”的版式：行高、列宽、合并格、Logo、防护用品图原样保留。
+- 每页 3 个步骤，步骤多了自动分页，页码自动编。
+- 照片自动排版、裁边，按要点加红框、红字、红叉和箭头标注。
+- 正确动作、错误示范（问题/影响）、作业者确认事项、注意事项、不良品处理方式按统一写法填写。
+- 数值不编造：照片里看不出、你也没提供的数值会写成【待确认】，交付时逐条列给你。
+
+## 一句话用法
+
+把本仓库链接 https://github.com/xmxiaomeng/changxin-sop-generator 发给你的 AI，附上照片和工序信息，然后说：
+
+> 安装这个 skill 并应用，把这个工作做一下
+
+AI 会先问清 SOP 名称、适用产品、每张照片对应哪一步等信息（一次问一个），再生成 xlsx。若所用客户端安装技能后要重开会话才生效，重开后再发一次照片和要求即可。
+
+## 运行环境
+
+- 需要能运行 Python 3 的 AI 客户端（如 WorkBuddy / CodeBuddy、Claude Code、Codex 等支持 Agent Skills 的客户端）。
+- 只用 Python 自带库就能运行；建议再装 Pillow（`pip install pillow`），会自动摆正手机照片方向并压缩体积。
+
+## 手动安装
+
+1. 从 GitHub 的 **Code → Download ZIP** 下载仓库，解压。
+2. 把里面的 `skills/sop-generator` 文件夹整个复制到你所用 AI 的技能目录，保留完整目录结构（`SKILL.md` 在这个文件夹的根部）。常见位置：
+   - Claude Code：用户目录下的 `.claude\skills\`
+   - WorkBuddy / CodeBuddy：用户目录下的 `.codebuddy\skills\`
+   - Codex：用户目录下的 `.agents\skills\`
+   具体位置以所用客户端的说明为准；不要把整个仓库根目录当成技能目录，也不要同时放两份同名技能。
+3. 重开会话，确认技能列表里出现 `sop-generator`。
+
+## 安装后怎么用
+
+```text
+用 sop-generator 帮我做一份作业指导书。
+SOP 名称：XXX上料作业指导书；适用产品：通用。
+照片 01～03 是第一步取片（02 是错误示范），04、05 是第二步核对型号。
+```
+
+签名、确认人、批准人默认沿用模版作者填写的名字，请在要求里写上你自己的名字，或生成后在 Excel 里修改。
+
+也可以不用 AI，直接运行脚本（先按 `SKILL.md` 第三节写好内容 JSON）：
+
+```text
+python skills/sop-generator/make_sop.py 内容.json 输出.xlsx
+```
+
+不带参数运行会打印用法。
+
+## 文件结构
+
+```text
+skills/sop-generator/
+├── SKILL.md                 ← 给 AI 看的写法规则和 JSON 格式
+├── make_sop.py              ← 生成脚本
+└── template/新版SOP模版.xlsx ← 空白模版
+```
+
+更新使用语义化版本号，例如 `1.0.1`。
+
+## 分享范围
+
+用户生成的 SOP、现场照片和生产资料不因使用本技能而获得公开许可，请勿提交到公开 Issue 或 Pull Request。
+
+脚本与规则采用 [MIT License](LICENSE)。公司名称、Logo 及商标的权利不包含在此许可中。

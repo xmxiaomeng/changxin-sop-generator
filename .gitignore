@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.env
+.env.*
+*.xlsx
+!skills/sop-generator/template/新版SOP模版.xlsx
+*.json
+*.png
+*.jpg
+*.jpeg
+*.zip
+.DS_Store
+Thumbs.db
