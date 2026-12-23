@@ -456,6 +456,54 @@ class Drawing:
 
 
 # ---------- 主流程 ----------
+def expand(steps):
+    """一行固定 5 格。超过的先停下来让制作人决定；制作人同意续行（步骤里写 "allow_extra": true）后，
+    多出来的接到下一块，左侧写“步骤N（续）”，后面的步骤号不变。"""
+    out, over = [], []
+    for i, step in enumerate(steps, 1):
+        label = step.get('label') or '步骤%d' % i
+        blocks, used, starts, total = [[]], [0], {}, 0        # starts：整步里第几格起 → 占几格
+        for cell in step.get('cells', []):
+            sp = min(max(1, int(cell.get('span', 1))), CELLS_PER_STEP)
+            if used[-1] + sp > CELLS_PER_STEP:
+                blocks.append([])
+                used.append(0)
+            blocks[-1].append(dict(cell, span=sp))
+            used[-1] += sp
+            starts[total] = sp
+            total += sp
+        confirms = step.get('confirm', [])
+        confs = [[] for _ in blocks]
+        b, room, ci = 0, used[0], 0                           # room：当前块还能放几格确认事项
+        last = len(blocks) - 1
+        if last == 0:
+            room = CELLS_PER_STEP
+        for cf in [confirms] if isinstance(confirms, str) else confirms:
+            cf = {'text': cf} if isinstance(cf, str) else cf
+            left = max(1, int(cf.get('span', starts.get(ci, 1))))
+            ci += left
+            while left:                                       # 跨到下一块的，两边都写上
+                if not room:
+                    b += 1
+                    if b == len(blocks):
+                        blocks.append([])
+                        confs.append([])
+                    room = used[b] if b < last else CELLS_PER_STEP
+                n = min(left, room)
+                confs[b].append(dict(cf, span=n))
+                left -= n
+                room -= n
+        if len(blocks) > 1 and not step.get('allow_extra'):
+            over.append('步骤%d（图片 %d 格，确认事项 %d 格）' % (i, total, ci))
+        for k, cells in enumerate(blocks):
+            out.append({'name': step.get('name', ''), 'label': label + ('（续）' if k else ''),
+                        'cells': cells, 'confirm': confs[k], 'no': i})
+    if over:
+        raise ValueError('没有生成：%s 超过一行 5 格。先压缩到 5 格以内（合并同类内容、几张图放一格）；'
+                         '压不下来就问制作人怎么改，不要自己删内容' % '、'.join(over))
+    return out
+
+
 def build(spec, out_path, template):
     zin = zipfile.ZipFile(template)
     files = {n: zin.read(n) for n in zin.namelist() if not n.endswith('/')}
@@ -466,7 +514,7 @@ def build(spec, out_path, template):
     tpl_drel = files['xl/drawings/_rels/drawing1.xml.rels'].decode('utf-8')
     geo = Geometry(tpl_sheet)
 
-    steps = spec['steps']
+    steps = expand(spec['steps'])
     if not steps:
         raise ValueError('没有步骤')
     pages = math.ceil(len(steps) / 3)
@@ -475,7 +523,7 @@ def build(spec, out_path, template):
     cautions = g('cautions', [])
     caution_text = '\n'.join('%d.%s' % (i + 1, re.sub(r'^\s*\d+[.、．]\s*', '', c)) for i, c in enumerate(cautions))
     if text_units(caution_text) > 650:
-        warn('右侧注意事项约 %d 字，可能和防护用品图重叠，建议精简到 8 条以内' % text_units(caution_text))
+        warn('右侧注意事项约 %d 字，可能和防护用品图重叠，建议精简' % text_units(caution_text))
     ng = g('ng_handling', [])
     ng_text = '\n'.join('%d.%s' % (i + 1, re.sub(r'^\s*\d+[.、．]\s*', '', c)) for i, c in enumerate(ng))
 
@@ -490,7 +538,7 @@ def build(spec, out_path, template):
             sh.xml = sh.xml.replace('tabSelected="1" ', '')
         # 表头
         sh.set('F4', g('title'))
-        sh.set('AD5', '适用产品：  ' + g('product', '通用'))
+        sh.set('AD5', '适用产品：  ' + (g('product') or '【待确认：适用产品】'))
         sh.set('AN5', '页码：  P%d/%d' % (p + 1, pages))
         hdr_cells = {'equipment': 'B8', 'control_value': 'I8', 'control_method': 'L8', 'process': 'P8',
                      'special': 'T8', 'special_mark': 'Y8', 'startup_check': 'AC8', 'instrument': 'AG8',
@@ -502,8 +550,8 @@ def build(spec, out_path, template):
         ver = dict(g('version', {}))
         ver.setdefault('date', datetime.date.today().strftime('%Y.%m.%d'))
         for k, ref in (('rev', 'AT8'), ('date', 'AW8'), ('content', 'AZ8'), ('checker', 'BC8'), ('author', 'BF8')):
-            if ver.get(k):
-                sh.set(ref, ver[k])
+            if ver.get(k) or k == 'author':                   # 改定人没写就空着
+                sh.set(ref, ver.get(k, ''))
         rec = g('receivers')
         if rec:
             for i, ref in enumerate(('AT14', 'AT15')):
@@ -513,7 +561,7 @@ def build(spec, out_path, template):
         sh.set('AT18', caution_text)
         sh.set_fit('E43', ng_text, 40 * 3.78 / 2.2, 2.6, red=False, h='left')
         sig = g('signers', {})
-        sh.set('AT43', sig.get('author', '周彤越'))
+        sh.set('AT43', sig.get('author', ''))
         sh.set('AY43', sig.get('checker', '刘威'))
         sh.set('BD43', sig.get('approver', '伍德齐'))
 
@@ -534,20 +582,15 @@ def build(spec, out_path, template):
             step = steps[si] if si < len(steps) else None
             name = ''
             if step:
-                name = step.get('label') or '步骤%d' % (si + 1)
+                name = step['label']
                 if step.get('name'):
                     name += '\n' + step['name']
             sh.set('B%d' % r0, name, st.derive(sh.cell_style('B%d' % r0), size=12, bold=True))
             cells = (step or {}).get('cells', [])
-            used = sum(max(1, int(c.get('span', 1))) for c in cells)
-            if used > CELLS_PER_STEP:
-                warn('步骤%d 的格子共占 %d 格，超过 5 格，多的没放' % (si + 1, used))
             pos = 0
             slots = []
             for cell in cells:
-                sp = max(1, int(cell.get('span', 1)))
-                if pos + sp > CELLS_PER_STEP:
-                    break
+                sp = cell['span']
                 slots.append((pos, sp, cell))
                 pos += sp
             while pos < CELLS_PER_STEP:
@@ -580,12 +623,12 @@ def build(spec, out_path, template):
                         im = {'file': im}
                     path = im['file'] if os.path.isabs(im['file']) else os.path.join(spec['_base'], im['file'])
                     if not os.path.exists(path):
-                        warn('找不到图片 %s（步骤%d）' % (im['file'], si + 1))
+                        warn('找不到图片 %s（步骤%d）' % (im['file'], step['no']))
                         continue
                     try:
                         data, ext, pw, ph = load_image(path)
                     except ValueError as e:
-                        warn('%s 没放进去：%s，请转成 jpg 或 png（步骤%d）' % (im['file'], e, si + 1))
+                        warn('%s 没放进去：%s，请转成 jpg 或 png（步骤%d）' % (im['file'], e, step['no']))
                         continue
                     media_n += 1
                     mname = 'sop_img%d.%s' % (media_n, ext)
@@ -600,18 +643,9 @@ def build(spec, out_path, template):
                     for rid, (x, y, w, h), crop, im in layout(items, ax + m, ay + m, aw - 2 * m, ah - 2 * m):
                         drw.add_picture(rid, int(x), int(y), int(w), int(h), im, crop)
             # 确认事项行
-            confirms = (step or {}).get('confirm', [])
-            if isinstance(confirms, str):
-                confirms = [confirms]
             ci = 0
-            starts = {pos: sp for pos, sp, _ in slots}      # 没写 span 的，跟上面那一格一样宽
-            for cf in confirms:
-                if isinstance(cf, str):
-                    cf = {'text': cf}
-                span = max(1, int(cf.get('span', starts.get(ci, 1))))
-                if ci + span > CELLS_PER_STEP:
-                    warn('步骤%d 的确认事项超出 5 格，多的没放' % (si + 1))
-                    break
+            for cf in (step or {}).get('confirm', []):
+                span = cf['span']
                 c0 = GRID_COL0 + ci * 8
                 merges.append('%s%d:%s%d' % (n2col(c0), r0 + 7, n2col(c0 + span * 8 - 1), r0 + 8))
                 sh.set_fit('%s%d' % (n2col(c0), r0 + 7), cf.get('text', ''), cw8 * span, 3)
@@ -678,7 +712,7 @@ def build(spec, out_path, template):
 KNOWN = {
     '最外层': 'title product header version note page_notes cautions ng_handling steps receivers signers',
     'header': 'equipment control_value control_method process special special_mark startup_check instrument material',
-    '步骤': 'name label cells confirm',
+    '步骤': 'name label cells confirm allow_extra',
     '格子': 'images caption problem effect span',
     '图片': 'file mark cross boxes labels arrows crop focus',
 }
@@ -730,6 +764,8 @@ def check(spec):
                 warn('步骤%d 第 %d 格是错误示范，下面没有对应的确认事项' % (i, b + 1))
     blob = json.dumps({k: v for k, v in spec.items() if k != 'steps'}, ensure_ascii=False)
     todo += re.findall(r'【待确认[^】]*】', blob)
+    if not spec.get('product'):
+        todo.append('【待确认：适用产品】')
     if not spec.get('title', '').endswith('作业指导书'):
         warn('标题建议以“作业指导书”结尾')
     return todo
@@ -755,17 +791,15 @@ def preview(spec, out, template):
             pass
     font = font or ImageFont.load_default()
     W, H, top = int(cw * k), int(ch * k), 32
-    steps = spec['steps']
+    steps = expand(spec['steps'])
     im_all = Image.new('RGB', (W * CELLS_PER_STEP + 1, (H + top) * len(steps) + 1), 'white')
     d = ImageDraw.Draw(im_all, 'RGBA')
     for si, step in enumerate(steps):
         oy = si * (H + top)
-        d.text((6, oy + 4), '步骤%d %s' % (si + 1, step.get('name', '')), fill='black', font=font)
+        d.text((6, oy + 4), step['label'] + ' ' + step['name'], fill='black', font=font)
         pos = 0
         for cell in step.get('cells', []):
-            sp = max(1, int(cell.get('span', 1)))
-            if pos + sp > CELLS_PER_STEP:
-                break
+            sp = cell['span']
             d.rectangle((pos * W, oy + top, (pos + sp) * W, oy + top + H), outline='black')
             items = []
             for im in cell.get('images', []):
@@ -820,11 +854,16 @@ def main():
     spec['_base'] = os.path.dirname(os.path.abspath(spec_path))
     todo = check(spec)
     if '--preview' in sys.argv:
-        preview(spec, out, template)
+        try:
+            preview(spec, out, template)
+        except ValueError as e:
+            sys.exit(str(e))
         print('预览图：%s' % out)
     else:
         try:
             pages = build(spec, out, template)
+        except ValueError as e:
+            sys.exit(str(e))
         except PermissionError:
             sys.exit('写不进 %s：多半是正在 WPS 里打开着，关掉它或换个文件名再生成' % out)
         print('已生成：%s（共 %d 页，%d 个步骤）' % (out, pages, len(spec['steps'])))
