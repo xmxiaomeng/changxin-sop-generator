@@ -225,25 +225,35 @@ def load_image(path):
     return buf.getvalue(), 'jpeg', im.size[0], im.size[1]
 
 
-MAX_CROP = 0.22   # 自动裁剪时每个方向最多裁掉原图的 22%，避免裁掉要点
+MAX_STRETCH = 1.5 # 照片拉伸变形去填满格子，长宽比最多改变 1.5 倍（小萌手工做的 SOP 就是这样处理的）
+MAX_CROP = 0.22   # 拉到头还填不满的才裁边，每边最多裁掉原图的 22%，避免裁掉要点
 
 
-def _auto_crop(pw, ph, cw, ch, focus):
-    """把图裁成接近格子比例；focus 是要保留的中心（原图比例）。返回 (左,上,右,下)。"""
+def _auto_crop(pw, ph, cw, ch, im):
+    """拉伸 MAX_STRETCH 倍还填不满格子时，算要裁掉的边 (左,上,右,下)。每一边最多裁 MAX_CROP；
+    红框、箭头及周围一圈不裁，放不下就宁可留白。focus 是要保留的中心（原图比例）。"""
+    focus = im.get('focus', (0.5, 0.5))
+    boxes, arrows = im.get('boxes', []), im.get('arrows', [])
+
+    def cut_axis(k, need):                        # k=0 左右，k=1 上下；need 是想裁掉的总比例
+        pts = [v for b in boxes for v in (b[k], b[k] + b[k + 2])] + [v for a in arrows for v in (a[k], a[k + 2])]
+        lo = min(MAX_CROP, max(min(pts) - 0.05, 0)) if pts else MAX_CROP
+        hi = min(MAX_CROP, max(1 - max(pts) - 0.05, 0)) if pts else MAX_CROP
+        cut = min(max(need, 0), lo + hi)
+        first = min(max(focus[k] - (1 - cut) / 2, cut - hi, 0), lo, cut)
+        return first, cut - first
+
     ia, ca = pw / ph, cw / ch
-    fx, fy = focus
     if ia > ca:                                   # 图太宽，左右裁
-        cut = min(1 - ca / ia, MAX_CROP * 2)
-        l = min(max(fx - (1 - cut) / 2, 0), cut)
-        return (l, 0, cut - l, 0)
-    cut = min(1 - ia / ca, MAX_CROP * 2)          # 图太高，上下裁
-    t = min(max(fy - (1 - cut) / 2, 0), cut)
-    return (0, t, 0, cut - t)
+        l, r = cut_axis(0, 1 - ca / ia * MAX_STRETCH)
+        return (l, 0, r, 0)
+    t, b = cut_axis(1, 1 - ia / ca * MAX_STRETCH)               # 图太高，上下裁
+    return (0, t, 0, b)
 
 
 def layout(items, bx, by, bw, bh):
     """items=[(rid, 宽, 高, 设置)]；在框 (bx,by,bw,bh) 里排版。
-    依次试 1×n、2×…… 各种行列数，每张图按需要裁边，选总显示面积最大的方案。
+    依次试 1×n、2×…… 各种行列数，选照片变形最少、显示最大的方案；每张图拉伸填满自己那块，不够再裁边。
     单张图设置里写了 crop=[左,上,右,下] 就按它裁；写 focus=[x,y] 指定保留中心；crop=false 不裁。"""
     n = len(items)
     gap = bh * 0.03
@@ -257,16 +267,17 @@ def layout(items, bx, by, bw, bh):
         placed, area = [], 0
         for k, (rid, pw, ph, im) in enumerate(items):
             c = im.get('crop', None)
-            if c is False or n == 1 and c is None:
+            if c is False:
                 crop = (0, 0, 0, 0)
             elif c:
                 crop = tuple(c)
             else:
-                crop = _auto_crop(pw, ph, cw, ch, im.get('focus', (0.5, 0.5)))
+                crop = _auto_crop(pw, ph, cw, ch, im)
             vw, vh = pw * (1 - crop[0] - crop[2]), ph * (1 - crop[1] - crop[3])
             sc = min(cw / vw, ch / vh)
             w, h = vw * sc, vh * sc
-            area += w * h
+            area += w * h                         # 按不变形时的大小比较，选最合适的行列数
+            w, h = min(cw, w * MAX_STRETCH), min(ch, h * MAX_STRETCH)
             placed.append((rid, w, h, crop, im))
         if best is None or area > best[0] * 1.02:
             best = (area, rows, cols, cw, ch, placed)
@@ -283,6 +294,14 @@ def layout(items, bx, by, bw, bh):
         y = y0 + r * (ch + gap) + (ch - h) / 2
         out.append((rid, (x, y, w, h), crop, im))
     return out
+
+
+def photo_areas(cell):
+    """一格里的照片区：[(从第几列起, 占几列, 照片)]。影响有自己的照片时，左半放问题、右半放影响；否则整格共用。"""
+    n = cell.get('span', 1) * 8
+    if cell.get('effect_images'):
+        return [(0, n // 2, cell.get('images', [])), (n // 2, n - n // 2, cell['effect_images'])]
+    return [(0, n, cell.get('images', []))]
 
 
 def place_marks(img, crop, x, y, w, h):
@@ -493,7 +512,7 @@ def expand(steps):
                 confs[b].append(dict(cf, span=n))
                 left -= n
                 room -= n
-        if len(blocks) > 1 and not step.get('allow_extra'):
+        if len(blocks) > 1 and step.get('allow_extra') is not True:
             over.append('步骤%d（图片 %d 格，确认事项 %d 格）' % (i, total, ci))
         for k, cells in enumerate(blocks):
             out.append({'name': step.get('name', ''), 'label': label + ('（续）' if k else ''),
@@ -531,6 +550,7 @@ def build(spec, out_path, template):
                  if not k.startswith(('xl/worksheets/', 'xl/drawings/'))}
     media_n = 0
     sheets_meta = []
+    lost = []                 # 缺的、读不了的照片：有就不生成，免得交出缺图的 SOP
 
     for p in range(pages):
         sh = Sheet(tpl_sheet, st, ss)
@@ -602,7 +622,6 @@ def build(spec, out_path, template):
                 L, R = n2col(c0), n2col(c0 + ncol - 1)
                 half = ncol // 2
                 M_ = n2col(c0 + half)
-                merges.append('%s%d:%s%d' % (L, r0, R, r0 + 4))
                 # 说明行
                 if cell.get('problem') or cell.get('effect'):
                     pr = cell.get('problem', '')
@@ -616,32 +635,40 @@ def build(spec, out_path, template):
                 else:
                     merges.append('%s%d:%s%d' % (L, r0 + 5, R, r0 + 6))
                     sh.set_fit('%s%d' % (L, r0 + 5), cell.get('caption', ''), cw8 * sp, 3)
-                # 图片：按张数和框的形状排成几行几列，必要时裁掉边缘，让每张图尽量大
-                items = []
-                for im in cell.get('images', []):
-                    if isinstance(im, str):
-                        im = {'file': im}
-                    path = im['file'] if os.path.isabs(im['file']) else os.path.join(spec['_base'], im['file'])
-                    if not os.path.exists(path):
-                        warn('找不到图片 %s（步骤%d）' % (im['file'], step['no']))
-                        continue
-                    try:
-                        data, ext, pw, ph = load_image(path)
-                    except ValueError as e:
-                        warn('%s 没放进去：%s，请转成 jpg 或 png（步骤%d）' % (im['file'], e, step['no']))
-                        continue
-                    media_n += 1
-                    mname = 'sop_img%d.%s' % (media_n, ext)
-                    new_files['xl/media/' + mname] = data
-                    rid = 'rIdS%d' % media_n
-                    drels.append((rid, mname))
-                    items.append((rid, pw, ph, im))
-                if items:
-                    ax, ay = geo.x(c0), geo.y(r0)
-                    aw, ah = geo.x(c0 + ncol) - ax, geo.y(r0 + 5) - ay
-                    m = 0.035 * ah
-                    for rid, (x, y, w, h), crop, im in layout(items, ax + m, ay + m, aw - 2 * m, ah - 2 * m):
-                        drw.add_picture(rid, int(x), int(y), int(w), int(h), im, crop)
+                # 图片：每个照片区按张数排成几行几列，拉伸或裁边填满
+                areas = photo_areas(cell)
+                for a0, acol, images in areas:
+                    ac = c0 + a0
+                    merges.append('%s%d:%s%d' % (n2col(ac), r0, n2col(ac + acol - 1), r0 + 4))
+                    if len(areas) > 1:            # 左右分开时，中间要有竖线
+                        for rr in range(r0, r0 + 5):
+                            for cc in range(ac, ac + acol):
+                                sh.set('%s%d' % (n2col(cc), rr), '', sh.cell_style('E13'))
+                    items = []
+                    for im in images:
+                        if isinstance(im, str):
+                            im = {'file': im}
+                        path = im['file'] if os.path.isabs(im['file']) else os.path.join(spec['_base'], im['file'])
+                        if not os.path.exists(path):
+                            lost.append('步骤%d 找不到 %s' % (step['no'], im['file']))
+                            continue
+                        try:
+                            data, ext, pw, ph = load_image(path)
+                        except ValueError as e:
+                            lost.append('步骤%d 的 %s 读不了（%s），请转成 jpg 或 png' % (step['no'], im['file'], e))
+                            continue
+                        media_n += 1
+                        mname = 'sop_img%d.%s' % (media_n, ext)
+                        new_files['xl/media/' + mname] = data
+                        rid = 'rIdS%d' % media_n
+                        drels.append((rid, mname))
+                        items.append((rid, pw, ph, im))
+                    if items:
+                        ax, ay = geo.x(ac), geo.y(r0)
+                        aw, ah = geo.x(ac + acol) - ax, geo.y(r0 + 5) - ay
+                        m = 0.035 * ah
+                        for rid, (x, y, w, h), crop, im in layout(items, ax + m, ay + m, aw - 2 * m, ah - 2 * m):
+                            drw.add_picture(rid, int(x), int(y), int(w), int(h), im, crop)
             # 确认事项行
             ci = 0
             for cf in (step or {}).get('confirm', []):
@@ -668,6 +695,9 @@ def build(spec, out_path, template):
                         'Target="../media/%s"/>' % (rid, mn) for rid, mn in drels)
         new_files['xl/drawings/_rels/drawing%d.xml.rels' % n] = tpl_drel.replace('</Relationships>', extra + '</Relationships>').encode('utf-8')
         sheets_meta.append(n)
+
+    if lost:
+        raise ValueError('没有生成，照片有问题：' + '；'.join(lost))
 
     # 工作簿、关系、内容类型
     wb = files['xl/workbook.xml'].decode('utf-8')
@@ -713,13 +743,15 @@ KNOWN = {
     '最外层': 'title product header version note page_notes cautions ng_handling steps receivers signers',
     'header': 'equipment control_value control_method process special special_mark startup_check instrument material',
     '步骤': 'name label cells confirm allow_extra',
-    '格子': 'images caption problem effect span',
+    '格子': 'images effect_images caption problem effect span',
     '图片': 'file mark cross boxes labels arrows crop focus',
 }
 
 
 def check(spec):
-    """生成前自查：写错的键名、不在 0～1 的坐标、没有确认事项的错误示范、【待确认】项。"""
+    """生成前自查。会让成品缺内容或排不了版的直接停下；其余只提醒。返回【待确认】项。"""
+    stop = []
+
     def keys(where, d, at):
         for k in d:
             if k not in KNOWN[where].split() and not k.startswith('_'):
@@ -734,15 +766,26 @@ def check(spec):
         blob = json.dumps(s, ensure_ascii=False)
         todo += ['步骤%d：%s' % (i, t) for t in re.findall(r'【待确认[^】]*】', blob)]
         if not s.get('cells'):
-            warn('步骤%d 没有图片和说明' % i)
+            stop.append('步骤%d 没有任何内容' % i)
         pos, starts, bad = 0, {}, []
         for c in s.get('cells', []):
             keys('格子', c, at)
+            if int(c.get('span', 1)) > CELLS_PER_STEP:
+                stop.append('步骤%d 有一格写了横跨 %s 格，一行最多 5 格' % (i, c['span']))
+            if bool(c.get('problem')) != bool(c.get('effect')):
+                warn('步骤%d 有一格的“问题”和“影响”没有成对写' % i)
+            if not (c.get('caption') or c.get('problem') or c.get('effect')):
+                warn('步骤%d 有一格没写说明' % i)
             if not c.get('images'):
                 warn('步骤%d 有一格没有图片' % i)
-            ims = [im for im in c.get('images', []) if isinstance(im, dict)]
+            if c.get('effect_images') and not c.get('effect'):
+                warn('步骤%d 有一格放了影响的照片（effect_images），但没写“影响”' % i)
+            ims = [im for im in c.get('images', []) + c.get('effect_images', []) if isinstance(im, dict)]
             for im in ims:
                 keys('图片', im, at)
+                cr = im.get('crop')
+                if cr and (len(cr) != 4 or min(cr) < 0 or cr[0] + cr[2] > 0.9 or cr[1] + cr[3] > 0.9):
+                    stop.append('步骤%d 的 %s 裁剪写错了：要写 [左, 上, 右, 下] 四个比例，左加右、上加下都不能超过 0.9' % (i, im.get('file', '')))
                 nums = [v for b in im.get('boxes', []) + im.get('arrows', []) for v in b] + list(im.get('cross', []))
                 nums += [lb[k] for lb in im.get('labels', []) if isinstance(lb, dict) for k in ('x', 'y') if k in lb]
                 if any(v < 0 or v > 1 for v in nums):
@@ -759,9 +802,13 @@ def check(spec):
             if cf.get('text'):
                 covered.update(range(ci, ci + span))
             ci += span
-        for b in bad:
-            if b not in covered:
-                warn('步骤%d 第 %d 格是错误示范，下面没有对应的确认事项' % (i, b + 1))
+        for b, sp in starts.items():
+            if not covered.intersection(range(b, b + sp)):
+                warn('步骤%d 第 %d 格%s，下面没有对应的确认事项' % (i, b + 1, '是错误示范' if b in bad else ''))
+        if ci > pos:
+            warn('步骤%d 的确认事项有 %d 格，比上面的图片多，检查上下有没有对齐' % (i, ci))
+    if stop:
+        raise ValueError('没有生成：' + '；'.join(stop))
     blob = json.dumps({k: v for k, v in spec.items() if k != 'steps'}, ensure_ascii=False)
     todo += re.findall(r'【待确认[^】]*】', blob)
     if not spec.get('product'):
@@ -800,38 +847,40 @@ def preview(spec, out, template):
         pos = 0
         for cell in step.get('cells', []):
             sp = cell['span']
-            d.rectangle((pos * W, oy + top, (pos + sp) * W, oy + top + H), outline='black')
-            items = []
-            for im in cell.get('images', []):
-                im = {'file': im} if isinstance(im, str) else im
-                try:
-                    data, _, pw, ph = load_image(os.path.join(spec['_base'], im['file']))
-                    items.append((data, pw, ph, im))
-                except (OSError, ValueError) as e:
-                    warn('%s 读不了：%s' % (im['file'], e))
-            m = 0.035 * ch
-            for data, (x, y, w, h), crop, im in layout(items, m, m, cw * sp - 2 * m, ch - 2 * m) if items else []:
-                P = lambda vx, vy: (pos * W + vx * k, oy + top + vy * k)
-                pic = Image.open(io.BytesIO(data))
-                pw, ph = pic.size
-                pic = pic.crop((int(pw * crop[0]), int(ph * crop[1]), int(pw * (1 - crop[2])), int(ph * (1 - crop[3]))))
-                im_all.paste(pic.resize((max(1, int(w * k)), max(1, int(h * k)))), tuple(map(int, P(x, y))))
-                for kind, *v in place_marks(im, crop, x, y, w, h):
-                    if kind == 'box':
-                        d.rectangle(P(v[0], v[1]) + P(v[0] + v[2], v[1] + v[3]), outline='red', width=5)
-                    elif kind == 'arrow':
-                        (ax, ay), (bx, by) = P(v[0], v[1]), P(v[2], v[3])
-                        t = math.atan2(by - ay, bx - ax)
-                        d.line((ax, ay, bx, by), fill='red', width=5)
-                        d.polygon([(bx, by)] + [(bx - 20 * math.cos(t + s), by - 20 * math.sin(t + s)) for s in (0.45, -0.45)], fill='red')
-                    elif kind == 'cross':
-                        (ax, ay), (bx, by) = P(v[0] + v[2] * .2, v[1] + v[2] * .2), P(v[0] + v[2] * .8, v[1] + v[2] * .8)
-                        d.line((ax, ay, bx, by), fill='red', width=14)
-                        d.line((ax, by, bx, ay), fill='red', width=14)
-                    else:
-                        c = P(v[1], v[2])
-                        d.rectangle(d.textbbox(c, v[0], font=font, anchor='mm'), fill=(255, 255, 255, 178))
-                        d.text(c, v[0], fill='red', font=font, anchor='mm')
+            for a0, acol, images in photo_areas(cell):
+                px, aw = pos * W + W * a0 // 8, cw * acol / 8
+                d.rectangle((px, oy + top, px + W * acol // 8, oy + top + H), outline='black')
+                items = []
+                for im in images:
+                    im = {'file': im} if isinstance(im, str) else im
+                    try:
+                        data, _, pw, ph = load_image(os.path.join(spec['_base'], im['file']))
+                        items.append((data, pw, ph, im))
+                    except (OSError, ValueError) as e:
+                        warn('%s 读不了：%s' % (im['file'], e))
+                m = 0.035 * ch
+                for data, (x, y, w, h), crop, im in layout(items, m, m, aw - 2 * m, ch - 2 * m) if items else []:
+                    P = lambda vx, vy: (px + vx * k, oy + top + vy * k)
+                    pic = Image.open(io.BytesIO(data))
+                    pw, ph = pic.size
+                    pic = pic.crop((int(pw * crop[0]), int(ph * crop[1]), int(pw * (1 - crop[2])), int(ph * (1 - crop[3]))))
+                    im_all.paste(pic.resize((max(1, int(w * k)), max(1, int(h * k)))), tuple(map(int, P(x, y))))
+                    for kind, *v in place_marks(im, crop, x, y, w, h):
+                        if kind == 'box':
+                            d.rectangle(P(v[0], v[1]) + P(v[0] + v[2], v[1] + v[3]), outline='red', width=5)
+                        elif kind == 'arrow':
+                            (ax, ay), (bx, by) = P(v[0], v[1]), P(v[2], v[3])
+                            t = math.atan2(by - ay, bx - ax)
+                            d.line((ax, ay, bx, by), fill='red', width=5)
+                            d.polygon([(bx, by)] + [(bx - 20 * math.cos(t + s), by - 20 * math.sin(t + s)) for s in (0.45, -0.45)], fill='red')
+                        elif kind == 'cross':
+                            (ax, ay), (bx, by) = P(v[0] + v[2] * .2, v[1] + v[2] * .2), P(v[0] + v[2] * .8, v[1] + v[2] * .8)
+                            d.line((ax, ay, bx, by), fill='red', width=14)
+                            d.line((ax, by, bx, ay), fill='red', width=14)
+                        else:
+                            c = P(v[1], v[2])
+                            d.rectangle(d.textbbox(c, v[0], font=font, anchor='mm'), fill=(255, 255, 255, 178))
+                            d.text(c, v[0], fill='red', font=font, anchor='mm')
             pos += sp
     im_all.save(out)
 
@@ -852,7 +901,10 @@ def main():
         except json.JSONDecodeError as e:
             sys.exit('内容文件格式不对：第 %d 行第 %d 列附近（%s）' % (e.lineno, e.colno, e.msg))
     spec['_base'] = os.path.dirname(os.path.abspath(spec_path))
-    todo = check(spec)
+    try:
+        todo = check(spec)
+    except ValueError as e:
+        sys.exit(str(e))
     if '--preview' in sys.argv:
         try:
             preview(spec, out, template)
